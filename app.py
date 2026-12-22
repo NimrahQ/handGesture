@@ -4,7 +4,7 @@ import math
 import os
 import threading
 import time
-from scroll import two_finger_scroll
+from scroll import two_finger_scroll, get_scroll_speed, reset_scroll
 from flask import Flask, Response, jsonify, render_template, send_from_directory
 
 
@@ -62,219 +62,53 @@ total_frames = int(
 
 print("Total video frames:", total_frames)
 
+# Decode every frame once up front. Seeking in the MP4 while the hand moves
+# is slow, and made fast gestures lag behind.
+video_jpgs = []
+while True:
+    ok, video_image = video.read()
+    if not ok:
+        break
+    video_jpgs.append(cv2.imencode(".jpg", video_image)[1].tobytes())
+video.release()
+
+if not video_jpgs:
+    print("Could not read video frames")
+    exit()
+
+total_frames = len(video_jpgs)
+
 
 # =========================================
 # CLOSEDNESS
 # =========================================
 
-#qasid's logic 
-def get_closedness(hand_landmarks, hand_label):
-    # Get wrist and middle MCP for angle calculation
-    wrist = hand_landmarks.landmark[0]
-    middle_mcp = hand_landmarks.landmark[9]
+# Fingertip-to-wrist distance divided by knuckle-to-wrist distance.
+# It shrinks steadily as a finger curls. Tune these if 0% or 100% is hard to reach.
+OPEN_RATIO = 1.80     # at or above this a finger counts as fully open
+CLOSED_RATIO = 1.00   # at or below this it counts as fully closed
 
-    hand_angle = math.atan2(middle_mcp.y - wrist.y, middle_mcp.x - wrist.x)
-    hand_angle_deg = math.degrees(hand_angle)
-    norm_angle = hand_angle_deg % 360
-    print(norm_angle," Norm Angle")
-    if hand_label =='Left':
-        print("LEFT HAND DETECTED")
-        index_tip = hand_landmarks.landmark[8]
-        index_pip = hand_landmarks.landmark[6]
-
-        middle_tip = hand_landmarks.landmark[12]
-        middle_pip = hand_landmarks.landmark[10]
-
-        ring_tip = hand_landmarks.landmark[16]
-        ring_pip = hand_landmarks.landmark[14]
-
-        pinky_tip = hand_landmarks.landmark[20]
-        pinky_pip = hand_landmarks.landmark[18]
-
-        thumb=hand_landmarks.landmark[4]
-        fingers_down = 0
-        thumb_pinky_check = False
-        print(norm_angle, "TRUE TRUE TRUE")
-        if (270 <= norm_angle < 360):
-       
-            #LEFT hand
-            #Tumb should be to the right of pinky
-            if thumb.x > pinky_tip.x:
-               
-                thumb_pinky_check = True
-                
-
-            if (
-                (index_tip.y > index_pip.y) and
-                (middle_tip.y > middle_pip.y) and
-                (ring_tip.y > ring_pip.y) and
-                (pinky_tip.y > pinky_pip.y)
-                ):
-                print("ALL 4 FINGERS DOWN")
-                fingers_down = 4
-            return fingers_down / 4.0
-
-        if (norm_angle >= 0) and (norm_angle < 90):
-            # print(norm_angle, "TRUE")
-            if (thumb.y > pinky_tip.y) or (thumb.y<pinky_tip.y):
-                # print("thumb.x =", thumb.x)
-                # print("pinky.x =", pinky_tip.x)
-                thumb_pinky_check = True
-
-                
-            if thumb_pinky_check:
-                # print(thumb_pinky_check, "thumb_pinky_check")
-
-                print(
-                    "1", index_tip.y > index_pip.y ,
-                      "2"  , middle_tip.y > middle_pip.y ,
-                        "3" , ring_tip.y > ring_pip.y ,
-                            "4",pinky_tip.y > pinky_pip.y 
-                 )
-                
-                if (
-                    index_tip.x < index_pip.x and
-                    middle_tip.x < middle_pip.x and
-                    ring_tip.x < ring_pip.x and
-                    pinky_tip.x < pinky_pip.x 
-                ):
-                 fingers_down = 4
-                print(fingers_down, "fingers_down")
-
-            return fingers_down / 4.0
-            
-        if(180 <= norm_angle  < 270):
-            if thumb.y < pinky_tip.y:
-                print("thumb.y =", thumb.y)
-                print("pinky.y =", pinky_tip.y)
-                thumb_pinky_check = True
-            if thumb_pinky_check:
-                print(thumb_pinky_check, "thumb_pinky_check")
-                if (
-                    (index_tip.x > index_pip.x) and
-                    (middle_tip.x > middle_pip.x) and
-                    (ring_tip.x > ring_pip.x) and
-                    (pinky_tip.x > pinky_pip.x) 
-                                ):
-                 
-                 
-                 
+# (tip, knuckle) for index, middle, ring, pinky
+FINGERS = ((8, 5), (12, 9), (16, 13), (20, 17))
 
 
-                 fingers_down = 4
-                return fingers_down / 4.0
-            else:
-                return 0
-        if(90 <= norm_angle < 180):
-            print("thumb.y =", thumb.y)
-            print("pinky.y =", pinky_tip.y)
-            if thumb.x < pinky_tip.x:
-                print("thumb.x =", thumb.x)
-                print("pinky.x =", pinky_tip.x)
-                if (
-                    (index_tip.y < index_pip.y) and
-                    (middle_tip.y < middle_pip.y) and
-                    (ring_tip.y < ring_pip.y) and
-                    (pinky_tip.y < pinky_pip.y)
-                    ):
-                 
-                 fingers_down=4
-                 
-                return fingers_down/4
-            else:
-                return 0    
-                                 
-        else:
-            print("out")
-            return 0.0 
-    elif hand_label == 'Right':
+def get_closedness(world_landmarks):
+    """0.0 = open hand, 1.0 = fist, with every value in between.
+    Works for either hand in any orientation."""
+    points = [(p.x, p.y, p.z) for p in world_landmarks.landmark]
+    wrist = points[0]
 
-        print("RIGHT HAND DETECTED")
-        index_tip = hand_landmarks.landmark[8]
-        index_pip = hand_landmarks.landmark[6]
+    curls = []
+    for tip, knuckle in FINGERS:
+        ratio = math.dist(points[tip], wrist) / math.dist(points[knuckle], wrist)
+        curl = (OPEN_RATIO - ratio) / (OPEN_RATIO - CLOSED_RATIO)
+        curls.append(max(0.0, min(1.0, curl)))
 
-        middle_tip = hand_landmarks.landmark[12]
-        middle_pip = hand_landmarks.landmark[10]
+    index, middle, ring, pinky = curls
 
-        ring_tip = hand_landmarks.landmark[16]
-        ring_pip = hand_landmarks.landmark[14]
-
-        pinky_tip = hand_landmarks.landmark[20]
-        pinky_pip = hand_landmarks.landmark[18]
-
-        thumb=hand_landmarks.landmark[4]
-        fingers_down = 0
-        thumb_pinky_check = False
-        # For upright (0-90 or 270-360)
-        if (norm_angle > 180) and (norm_angle < 270):
-            # Right hand upright: thumb should be to the left of pinky
-            if thumb.x < pinky_tip.x:
-                thumb_pinky_check = True
-            # Compare Y: tip should be BELOW pip (y > pip.y)
-            if thumb_pinky_check:
-                if ((index_tip.y > index_pip.y) and (middle_tip.y > middle_pip.y) and
-                    (ring_tip.y > ring_pip.y) and (pinky_tip.y > pinky_pip.y)):
-                    fingers_down = 4
-            return fingers_down / 4.0
-
-
-        if (norm_angle >= 90) and (norm_angle < 180):
-            print(norm_angle, "TRUE")
-            # Right hand upright: thumb should be to the left of pinky
-            if thumb.x < pinky_tip.x:
-                thumb_pinky_check = True
-            # Compare Y: tip should be BELOW pip (y > pip.y)
-
-          
-            if thumb_pinky_check:
-                if ((index_tip.x > index_pip.x) and (middle_tip.x > middle_pip.x) and
-                    (ring_tip.x > ring_pip.x) and (pinky_tip.x > pinky_pip.x)):
-                    fingers_down = 4
-            return fingers_down / 4.0
-        if (norm_angle > 270) and (norm_angle < 360):
-            
-            # Right hand upright: thumb should be to the left of pinky
-            if thumb.x > pinky_tip.x:
-                thumb_pinky_check = True
-            # Compare Y: tip should be BELOW pip (y > pip.y)
-            if thumb_pinky_check:
-                if ((index_tip.x < index_pip.x) and (middle_tip.x < middle_pip.x) and
-                    (ring_tip.x < ring_pip.x) and (pinky_tip.x < pinky_pip.x)):
-                    fingers_down = 4
-            return fingers_down / 4.0
-        
-        if (norm_angle >= 0) and (norm_angle < 90):
-
-            print(norm_angle, "TRUE")
-
-            if thumb.x > pinky_tip.x:
-
-                thumb_pinky_check = True
-
-                if thumb_pinky_check:
-
-                    if ((index_tip.y < index_pip.y) and
-                        (middle_tip.y < middle_pip.y) and
-                        (ring_tip.y < ring_pip.y) and
-                        (pinky_tip.y < pinky_pip.y)):
-
-                        fingers_down = 4
-
-            return fingers_down / 4.0
-        
-       
-        else:
-            return 0.0
-        # if thumb.x<pinky_tip.x:
-
-        #     if ((index_tip.y > index_pip.y) and (middle_tip.y > middle_pip.y) and
-        #     (ring_tip.y > ring_pip.y) and (pinky_tip.y > pinky_pip.y)):
-        #         fingers_down=4
-
-        #     return fingers_down / 4.0
-        # else:
-        #     return fingers_down     
-        # return 0
+    # Both pairs must curl, so the two-finger scroll gesture (index and
+    # middle up) leaves the paper flat however far ring and pinky are folded
+    return min((index + middle) / 2, (ring + pinky) / 2)
 
 
 
@@ -361,6 +195,7 @@ state = {
     "frame": 0,
     "total_frames": total_frames,
     "hand": None,
+    "scroll": 0.0,
     "camera_jpg": None,
     "video_jpg": None,
 }
@@ -414,6 +249,7 @@ def stop_camera():
                 state["camera_jpg"]= None
                 state['closedness'] = 0.0
                 state["hand"] = None
+                state["scroll"] = 0.0
 
                 print("Camera OFF")
 
@@ -464,13 +300,13 @@ def processing_loop():
 
     frame_count = 0
 
-    # Persist across frames so skipped MediaPipe frames reuse the last result
+    # Persist across frames so the smoothing and hand-lost hold work
     results = None
     closedness = 0.0
+    target_closedness = 0.0
     hand_label = None
 
-    last_target = -1
-    video_frame = None
+    missed = 0
 
     while True:
 
@@ -495,6 +331,7 @@ def processing_loop():
                     # Camera was turned off: forget stale detections
                     results = None
                     closedness = 0.0
+                    target_closedness = 0.0
                     hand_label = None
                     frame_count = 0
                 time.sleep(0.03)
@@ -506,25 +343,30 @@ def processing_loop():
             frame = cv2.flip(frame, 1)
 
             # =====================================
-            # MEDIAPIPE (every 5th frame)
+            # MEDIAPIPE (every frame, so fast gestures are followed)
             # =====================================
 
-            if frame_count % 5 == 0:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            results = hands.process(rgb)
 
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                results = hands.process(rgb)
+            if results and results.multi_hand_landmarks:
+                missed = 0
+                hand_label = results.multi_handedness[0].classification[0].label
 
-                closedness = 0.0
-                hand_label = None
+                target_closedness = get_closedness(
+                    results.multi_hand_world_landmarks[0]
+                )
+            else:
+                # A fast hand blurs and is lost for a few frames. Hold the
+                # last value instead of snapping the paper open.
+                missed += 1
+                if missed > 8:
+                    target_closedness = 0.0
+                    hand_label = None
 
-                if results and results.multi_hand_landmarks:
-                    hand_landmarks = results.multi_hand_landmarks[0]
-                    hand_label = results.multi_handedness[0].classification[0].label
-
-                    closedness = get_closedness(
-                        hand_landmarks,
-                        hand_label
-                    ) or 0.0
+            # Small changes are smoothed, big (fast) changes follow at once
+            change = target_closedness - closedness
+            closedness += change * min(1.0, 0.35 + 2 * abs(change))
 
             # =====================================
             # DRAW + TWO-FINGER SCROLL
@@ -548,18 +390,18 @@ def processing_loop():
                 y1 = (h - box_height) // 2
                 y2 = y1 + box_height
 
-                # Only act on fresh detections, not stale cached ones
-                if frame_count % 5 == 0:
-                    is_scrolling = two_finger_scroll(
-                        hand_landmarks,
-                        y1,
-                        y2,
-                        h
-                    )
-                    scroll_active[0] = is_scrolling
+                scroll_active[0] = two_finger_scroll(
+                    hand_landmarks,
+                    y1,
+                    y2,
+                    h
+                )
 
                 if scroll_active[0]:
                     draw_scroll_box(frame)
+
+            else:
+                reset_scroll()
 
             # =====================================
             # CONVERT HAND POSITION TO VIDEO FRAME
@@ -570,26 +412,13 @@ def processing_loop():
                 min(total_frames - 1, int(closedness * (total_frames - 1)))
             )
 
-            if target_frame != last_target or video_frame is None:
-                video.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
-                video_success, new_frame = video.read()
-
-                if video_success:
-                    video_frame = new_frame
-                    last_target = target_frame
-
-            if video_frame is None:
-                time.sleep(0.03)
-                continue
-
             # =====================================
             # SEND FRAMES TO THE WEB PAGE
             # =====================================
 
             ok_cam, camera_jpg = cv2.imencode(".jpg", frame)
-            ok_vid, video_jpg = cv2.imencode(".jpg", video_frame)
 
-            if not (ok_cam and ok_vid):
+            if not ok_cam:
                 continue
 
             with state_lock:
@@ -598,8 +427,9 @@ def processing_loop():
                     state["closedness"] = float(closedness)
                     state["frame"] = target_frame
                     state["hand"] = hand_label
+                    state["scroll"] = get_scroll_speed()
                     state["camera_jpg"] = camera_jpg.tobytes()
-                    state["video_jpg"] = video_jpg.tobytes()
+                    state["video_jpg"] = video_jpgs[target_frame]
 
         except Exception as e:
             # Never let the worker thread die; a dead thread = frozen camera
@@ -646,6 +476,11 @@ def video_feed():
     )
 
 
+@app.route("/camera_view")
+def camera_view():
+    return render_template("camera.html")
+
+
 @app.route("/camera_feed")
 def camera_feed():
     return Response(
@@ -676,6 +511,7 @@ def hand():
             frame=state["frame"],
             total_frames=state["total_frames"],
             hand=state["hand"],
+            scroll=state["scroll"],
         )
 
 
@@ -683,14 +519,7 @@ def hand():
 def resources(filename):
     return send_from_directory(os.path.join(BASE_DIR, "resources"), filename)
 
-video.set(cv2.CAP_PROP_POS_FRAMES, 0)
-ok, first_frame = video.read()
-if not ok:
-    print("Could not read first frame")
-    exit()
-
-_, poster_buf = cv2.imencode(".jpg", first_frame)
-POSTER_JPG = poster_buf.tobytes()
+POSTER_JPG = video_jpgs[0]
 
 
 # with your other routes
@@ -718,7 +547,5 @@ if __name__ == "__main__":
         if cap is not None:
 
             cap.release()
-
-            video.release()
 
             hands.close()

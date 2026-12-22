@@ -69,7 +69,7 @@
     ================================= */
 
     main {
-        height: calc(100vh - 90px);
+        min-height: calc(100vh - 90px);
         display: grid;
         grid-template-columns: 48% 52%;
         padding: 40px 48px 48px;
@@ -330,11 +330,9 @@
     ================================= */
 
     .interaction {
-        position: absolute;
-        left: 48px;
-        bottom: 35px;
-
-        width: calc(48% - 118px);
+        width: 100%;
+        max-width: 520px;
+        margin-top: 32px;
 
         opacity: 0;
         transform: translateY(20px);
@@ -417,18 +415,48 @@
             margin-top: 40px;
         }
 
-        .interaction {
-            position: relative;
-            left: auto;
-            bottom: auto;
+        .camera-controls {
+            flex-wrap: wrap;
+        }
+    }
 
-            width: 100%;
+    /* Short desktop screens: tighten spacing so the progress bar stays in view */
 
-            margin-top: 30px;
+    @media (min-width: 901px) and (max-height: 850px) {
+
+        main {
+            padding-top: 16px;
+            padding-bottom: 24px;
+        }
+
+        .red-line {
+            margin-bottom: 18px;
+        }
+
+        .eyebrow {
+            margin-bottom: 12px;
+        }
+
+        h1 {
+            font-size: clamp(44px, 8.5vh, 80px);
+        }
+
+        .description {
+            margin-top: 20px;
+            font-size: 17px;
+            line-height: 1.6;
         }
 
         .camera-controls {
-            flex-wrap: wrap;
+            margin-top: 24px;
+        }
+
+        .interaction {
+            margin-top: 20px;
+        }
+
+        .video-wrapper {
+            width: min(100%, 620px, calc(100vh - 130px));
         }
     }
 
@@ -1081,9 +1109,10 @@ showHandBtn.addEventListener("click", async () => {
         if (!cameraWindow || cameraWindow.closed) {
 
             cameraWindow = window.open(
-                "/camera_feed",
+                "/camera_view",
                 "handCamera",
-                "width=700,height=600,resizable=yes"
+                // Top right, so it stays clear of the middle of the page
+                `width=480,height=400,left=${screen.availWidth - 500},top=40,resizable=yes`
             );
 
         }
@@ -1170,6 +1199,10 @@ offCameraBtn.addEventListener("click", async () => {
 
             const data =
                 await response.json();
+
+
+            scrollSpeed =
+                cameraOn ? data.scroll : 0;
 
 
             let value =
@@ -1265,6 +1298,34 @@ offCameraBtn.addEventListener("click", async () => {
         );
 
     }
+
+
+    /*
+        Two-finger scroll. Done by the page itself, so it works
+        without clicking and whichever window has focus.
+    */
+
+    const MAX_SCROLL = 1200; // pixels per second at the box edge
+    let scrollSpeed = 0;
+    let scrollRest = 0;
+    let lastTime = 0;
+
+    function autoScroll(time) {
+        const seconds = Math.min((time - lastTime) / 1000, 0.05);
+        lastTime = time;
+
+        if (cameraOn && scrollSpeed) {
+            // Keep the fraction so slow speeds still move
+            scrollRest -= scrollSpeed * MAX_SCROLL * seconds;
+            const pixels = Math.trunc(scrollRest);
+            scrollRest -= pixels;
+            window.scrollBy({ top: pixels, behavior: "instant" });
+        }
+
+        requestAnimationFrame(autoScroll);
+    }
+
+    requestAnimationFrame(autoScroll);
 
 
     /*
